@@ -6,7 +6,12 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-from preprocessing import DISTRICTS, PROD, load_demo_monthly, predict_from_monthly
+from preprocessing import (
+    DISTRICTS,
+    MODEL_OPTIONS,
+    load_demo_monthly,
+    predict_from_monthly,
+)
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -17,36 +22,42 @@ st.set_page_config(
 )
 
 st.title("🌾 Odisha Drought Prediction System")
-st.caption("Enter the observation date and current climate values to run the trained ML model.")
+st.caption("Compare trained ML models using a current climate observation.")
 
 with st.sidebar:
     st.header("Prediction Settings")
     district = st.selectbox("District", DISTRICTS)
-    st.divider()
-    st.info(
-        "Enter the observation date and the six current climate variables. "
-        "The app combines the current observation with stored district history "
-        "to construct the 12-month temporal input required by the trained model."
-    )
 
-cfg = PROD["SPEI12"]
+    model_keys = list(MODEL_OPTIONS.keys())
+    selected_model = st.selectbox(
+        "Model",
+        model_keys,
+        format_func=lambda k: MODEL_OPTIONS[k]["label"],
+        index=0,
+        help="BiGRU is marked Preferred because it achieved the highest validation R².",
+    )
+    selected_cfg = MODEL_OPTIONS[selected_model]
+
+    st.divider()
+    if selected_cfg["preferred"]:
+        st.success(
+            "⭐ Preferred model: BiGRU\n\n"
+            "Highest validation R² among the five evaluated RAW SPEI12 models."
+        )
+    else:
+        st.info(
+            "Alternative comparison model. "
+            "BiGRU remains the preferred production model."
+        )
 
 st.subheader("Current Climate Observation")
 st.caption(
-    "The model works on monthly data. The selected day is recorded as the observation date; "
-    "the month and year determine the seasonal position used by the model."
+    "Enter the observation date and the six current climate values. "
+    "The app combines them with historical district context to construct "
+    "the 12-month temporal input required by the trained models."
 )
 
-# The deployed model needs 12 monthly rows plus warm-up history for 12-month rolling
-# features. We keep 22 historical observations and append the user's current observation.
-BASE_INPUTS = [
-    "rainfall",
-    "pet",
-    "rh",
-    "solar",
-    "wind",
-    "soil_moisture",
-]
+BASE_INPUTS = ["rainfall", "pet", "rh", "solar", "wind", "soil_moisture"]
 
 demo_df = load_demo_monthly(district).sort_values("date").copy()
 history = demo_df[["date"] + BASE_INPUTS].tail(22).copy()
@@ -57,72 +68,61 @@ observation_date = st.date_input(
     "Select day / month / year",
     value=date.today(),
     format="DD/MM/YYYY",
-    help="The model is monthly, so the selected month and year determine the temporal position. The day is retained as the observation date.",
 )
 
 left, right = st.columns(2)
-
 with left:
-    rainfall = st.number_input(
-        "Rainfall",
-        value=float(latest["rainfall"]),
-        format="%.4f",
-        help="Current rainfall observation.",
-    )
-    pet = st.number_input(
-        "PET",
-        value=float(latest["pet"]),
-        format="%.4f",
-        help="Current potential evapotranspiration observation.",
-    )
-    rh = st.number_input(
-        "Relative Humidity",
-        value=float(latest["rh"]),
-        format="%.4f",
-        help="Current relative humidity observation.",
-    )
-
+    rainfall = st.number_input("Rainfall", value=float(latest["rainfall"]), format="%.4f")
+    pet = st.number_input("PET", value=float(latest["pet"]), format="%.4f")
+    rh = st.number_input("Relative Humidity", value=float(latest["rh"]), format="%.4f")
 with right:
-    solar = st.number_input(
-        "Solar Radiation",
-        value=float(latest["solar"]),
-        format="%.4f",
-        help="Current solar radiation observation.",
-    )
-    wind = st.number_input(
-        "Wind Speed",
-        value=float(latest["wind"]),
-        format="%.4f",
-        help="Current wind speed observation.",
-    )
-    soil_moisture = st.number_input(
-        "Soil Moisture",
-        value=float(latest["soil_moisture"]),
-        format="%.4f",
-        help="Current soil-moisture observation.",
-    )
+    solar = st.number_input("Solar Radiation", value=float(latest["solar"]), format="%.4f")
+    wind = st.number_input("Wind Speed", value=float(latest["wind"]), format="%.4f")
+    soil_moisture = st.number_input("Soil Moisture", value=float(latest["soil_moisture"]), format="%.4f")
 
 st.markdown("---")
 
-c1, c2 = st.columns([1.2, 1])
-with c1:
-    st.markdown("### Machine-learning prediction")
-    st.write(f"Production model: **{cfg['display_model']}**")
-with c2:
-    run_prediction = st.button(
-        "🚀 Predict Drought Risk",
-        type="primary",
+info_left, info_right = st.columns(2)
+with info_left:
+    st.markdown("### Selected model")
+    if selected_cfg["preferred"]:
+        st.success("⭐ BiGRU — Preferred")
+    else:
+        st.write(f"**{selected_model}**")
+    st.caption(f"Validation R²: {selected_cfg['validation_r2']:.4f}")
+
+with info_right:
+    st.markdown("### Model comparison")
+    comparison = pd.DataFrame(
+        [
+            {
+                "Model": cfg["label"],
+                "Validation R²": cfg["validation_r2"],
+                "Preferred": "✓" if cfg["preferred"] else "",
+            }
+            for cfg in MODEL_OPTIONS.values()
+        ]
+    ).sort_values("Validation R²", ascending=False)
+    st.dataframe(
+        comparison,
+        hide_index=True,
         width="stretch",
+        column_config={
+            "Validation R²": st.column_config.NumberColumn("Validation R²", format="%.4f")
+        },
     )
+
+run_prediction = st.button(
+    f"🚀 Predict with {selected_model}",
+    type="primary",
+    width="stretch",
+)
 
 if run_prediction:
     try:
         selected_date = pd.Timestamp(observation_date)
         selected_month = selected_date.to_period("M").to_timestamp()
 
-        # Treat the stored historical sequence as the 22 months immediately preceding
-        # the selected observation month. This preserves the temporal sequence even when
-        # the user chooses a future calendar year for a live scenario.
         context_dates = pd.date_range(
             end=selected_month - pd.offsets.MonthBegin(1),
             periods=len(history),
@@ -133,7 +133,7 @@ if run_prediction:
 
         current_row = pd.DataFrame(
             [{
-                "date": selected_date,
+                "date": selected_month,
                 "rainfall": rainfall,
                 "pet": pet,
                 "rh": rh,
@@ -148,21 +148,10 @@ if run_prediction:
             ignore_index=True,
         ).sort_values("date").reset_index(drop=True)
 
-        # The preprocessing pipeline is monthly, so the day is only a timestamp label.
-        # Normalize the current row to the selected month for feature construction.
-        model_history["date"] = pd.to_datetime(model_history["date"])
-        model_history.loc[
-            model_history.index[-1], "date"
-        ] = selected_month
-
-        result = predict_from_monthly(
-            model_history,
-            district,
-            "SPEI12",
-        )
+        result = predict_from_monthly(model_history, district, selected_model)
 
         st.success(
-            f"Prediction generated for {selected_date.strftime('%d %B %Y')}."
+            f"Prediction generated for {selected_date.strftime('%d %B %Y')} using **{selected_model}**."
         )
 
         r1, r2, r3 = st.columns(3)
@@ -170,35 +159,34 @@ if run_prediction:
         r2.metric("Drought Risk", result["category"])
         r3.metric("Severity", result["severity"])
 
-        st.info(
-            f"**{result['category']}** with a **{result['severity']}** severity level."
-        )
+        if selected_cfg["preferred"]:
+            st.success(
+                f"⭐ **Preferred model: BiGRU** — "
+                f"{result['category']} ({result['severity']})"
+            )
+            st.caption(
+                "BiGRU is preferred because it achieved the highest validation R² "
+                "among the five evaluated RAW SPEI12 models."
+            )
+            st.caption(
+                f"Final production BiGRU test R² on untouched 2023–2025 data: "
+                f"{selected_cfg['final_test_r2']:.3f}"
+            )
+        else:
+            st.info(
+                f"**{selected_model}** predicts **{result['category']}** "
+                f"with **{result['severity']}** severity. "
+                "Compare against the preferred BiGRU for the production result."
+            )
 
-        st.caption(
-            "The model uses the current observation together with historical district "
-            "context to construct the required 12-month temporal input."
-        )
-
-        st.markdown("### Model performance on untouched 2023–2025 test data")
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("R²", f"{cfg['r2']:.3f}")
-        m2.metric("RMSE", f"{cfg['rmse']:.3f}")
-        m3.metric("MAE", f"{cfg['mae']:.3f}")
-        m4.metric("Accuracy", f"{cfg['accuracy'] * 100:.2f}%")
-
-        st.caption(
-            f"Balanced accuracy: {cfg['balanced_accuracy'] * 100:.2f}% · "
-            f"Macro F1: {cfg['f1_macro']:.3f}"
-        )
-
-        with st.expander("Show the context used by the model"):
+        with st.expander("Show the 12-month context used by the model"):
             display_df = model_history.tail(12).copy()
             display_df["date"] = pd.to_datetime(display_df["date"]).dt.strftime("%Y-%m")
             st.dataframe(display_df, hide_index=True, width="stretch")
 
         with st.expander("How the ML pipeline works"):
             st.code(
-                "Selected observation date + current climate values\n"
+                "Current climate observation\n"
                 "        +\n"
                 "Historical district context\n"
                 "        ↓\n"
@@ -206,9 +194,9 @@ if run_prediction:
                 "        ↓\n"
                 "Engineered climate features\n"
                 "        ↓\n"
-                "Saved feature scaler\n"
+                "Saved feature scaling + district encoding\n"
                 "        ↓\n"
-                "Trained BiGRU model\n"
+                f"{selected_model}\n"
                 "        ↓\n"
                 "Drought score\n"
                 "        ↓\n"
@@ -218,31 +206,25 @@ if run_prediction:
 
     except Exception as exc:
         st.error(f"Prediction failed: {exc}")
-
 else:
     st.markdown(
         """
         ### How to use the application
 
         1. Select the district.
-        2. Select the observation day, month, and year.
-        3. Enter the current values for:
-           - Rainfall
-           - PET
-           - Relative humidity
-           - Solar radiation
-           - Wind speed
-           - Soil moisture
-        4. Click **Predict Drought Risk**.
+        2. Select the model.
+        3. Select the observation day, month, and year.
+        4. Enter rainfall, PET, relative humidity, solar radiation, wind speed, and soil moisture.
+        5. Click **Predict**.
 
-        The app uses the **already-trained production model**. It does not retrain anything.
+        **⭐ BiGRU is the preferred production model.**
+        Other models are provided for comparison and may produce different predictions.
         """
     )
 
 st.divider()
 st.caption(
-    "Important: the model is a regression model trained on a 12-month temporal sequence. "
-    "The displayed result is a predicted drought score and severity category, not a calibrated "
-    "percentage probability of drought. The selected day is recorded, while the model operates "
-    "at monthly resolution."
+    "Important: the trained models predict a drought score from a 12-month temporal input. "
+    "The result is a predicted drought score/severity category, not a calibrated percentage probability. "
+    "The model operates at monthly resolution."
 )
