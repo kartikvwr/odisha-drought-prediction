@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import warnings
+from datetime import date
 
-import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -17,31 +17,28 @@ st.set_page_config(
 )
 
 st.title("🌾 Odisha Drought Prediction System")
-st.caption("Enter the current climate observation and run the already-trained ML model.")
+st.caption("Enter the observation date and current climate values to run the trained ML model.")
 
 with st.sidebar:
     st.header("Prediction Settings")
     district = st.selectbox("District", DISTRICTS)
     st.divider()
     st.info(
-        "Enter the current observation for rainfall, PET, relative humidity, "
-        "solar radiation, wind speed, and soil moisture. The app combines it "
-        "with stored historical context to build the 12-month sequence required "
-        "by the trained model."
+        "Enter the observation date and the six current climate variables. "
+        "The app combines the current observation with stored district history "
+        "to construct the 12-month temporal input required by the trained model."
     )
 
 cfg = PROD["SPEI12"]
 
 st.subheader("Current Climate Observation")
 st.caption(
-    "For the live demo, the six values below are treated as the current month's "
-    "climate observation. The app uses stored district history as the remaining context."
+    "The model works on monthly data. The selected day is recorded as the observation date; "
+    "the month and year determine the seasonal position used by the model."
 )
 
-# The deployed model needs 12 monthly rows plus enough warm-up history to calculate
-# the 12-month rolling features. We therefore keep 22 historical rows and append
-# the user's current observation as the 23rd row; the model then consumes the
-# final 12 engineered rows.
+# The deployed model needs 12 monthly rows plus warm-up history for 12-month rolling
+# features. We keep 22 historical observations and append the user's current observation.
 BASE_INPUTS = [
     "rainfall",
     "pet",
@@ -53,8 +50,15 @@ BASE_INPUTS = [
 
 demo_df = load_demo_monthly(district).sort_values("date").copy()
 history = demo_df[["date"] + BASE_INPUTS].tail(22).copy()
-
 latest = history.tail(1).iloc[0]
+
+st.markdown("### Observation date")
+observation_date = st.date_input(
+    "Select day / month / year",
+    value=date.today(),
+    format="DD/MM/YYYY",
+    help="The model is monthly, so the selected month and year determine the temporal position. The day is retained as the observation date.",
+)
 
 left, right = st.columns(2)
 
@@ -113,11 +117,23 @@ with c2:
 
 if run_prediction:
     try:
-        current_date = pd.Timestamp.today().to_period("M").to_timestamp()
+        selected_date = pd.Timestamp(observation_date)
+        selected_month = selected_date.to_period("M").to_timestamp()
+
+        # Treat the stored historical sequence as the 22 months immediately preceding
+        # the selected observation month. This preserves the temporal sequence even when
+        # the user chooses a future calendar year for a live scenario.
+        context_dates = pd.date_range(
+            end=selected_month - pd.offsets.MonthBegin(1),
+            periods=len(history),
+            freq="MS",
+        )
+        historical_context = history.copy()
+        historical_context["date"] = context_dates
 
         current_row = pd.DataFrame(
             [{
-                "date": current_date,
+                "date": selected_date,
                 "rainfall": rainfall,
                 "pet": pet,
                 "rh": rh,
@@ -127,7 +143,17 @@ if run_prediction:
             }]
         )
 
-        model_history = pd.concat([history, current_row], ignore_index=True)
+        model_history = pd.concat(
+            [historical_context, current_row],
+            ignore_index=True,
+        ).sort_values("date").reset_index(drop=True)
+
+        # The preprocessing pipeline is monthly, so the day is only a timestamp label.
+        # Normalize the current row to the selected month for feature construction.
+        model_history["date"] = pd.to_datetime(model_history["date"])
+        model_history.loc[
+            model_history.index[-1], "date"
+        ] = selected_month
 
         result = predict_from_monthly(
             model_history,
@@ -135,7 +161,9 @@ if run_prediction:
             "SPEI12",
         )
 
-        st.success("Prediction generated from the current observation and historical context.")
+        st.success(
+            f"Prediction generated for {selected_date.strftime('%d %B %Y')}."
+        )
 
         r1, r2, r3 = st.columns(3)
         r1.metric("Drought Score", f"{result['prediction']:.3f}")
@@ -170,7 +198,7 @@ if run_prediction:
 
         with st.expander("How the ML pipeline works"):
             st.code(
-                "Current climate observation\n"
+                "Selected observation date + current climate values\n"
                 "        +\n"
                 "Historical district context\n"
                 "        ↓\n"
@@ -197,14 +225,15 @@ else:
         ### How to use the application
 
         1. Select the district.
-        2. Enter the current values for:
+        2. Select the observation day, month, and year.
+        3. Enter the current values for:
            - Rainfall
            - PET
            - Relative humidity
            - Solar radiation
            - Wind speed
            - Soil moisture
-        3. Click **Predict Drought Risk**.
+        4. Click **Predict Drought Risk**.
 
         The app uses the **already-trained production model**. It does not retrain anything.
         """
@@ -214,5 +243,6 @@ st.divider()
 st.caption(
     "Important: the model is a regression model trained on a 12-month temporal sequence. "
     "The displayed result is a predicted drought score and severity category, not a calibrated "
-    "percentage probability of drought."
+    "percentage probability of drought. The selected day is recorded, while the model operates "
+    "at monthly resolution."
 )
