@@ -37,6 +37,7 @@ MODEL_OPTIONS = {
         "validation_r2": 0.7471,
         "preferred": True,
         "final_test_r2": 0.787271,
+        "artifact_dir": "models",
     },
     "BiLSTM": {
         "label": "BiLSTM",
@@ -45,6 +46,7 @@ MODEL_OPTIONS = {
         "model_type": "neural",
         "validation_r2": 0.6784,
         "preferred": False,
+        "artifact_dir": "models",
     },
     "XGBoost": {
         "label": "XGBoost",
@@ -53,6 +55,7 @@ MODEL_OPTIONS = {
         "model_type": "xgb",
         "validation_r2": 0.6443,
         "preferred": False,
+        "artifact_dir": "models",
     },
     "LSTM": {
         "label": "LSTM",
@@ -61,6 +64,7 @@ MODEL_OPTIONS = {
         "model_type": "neural",
         "validation_r2": 0.6015,
         "preferred": False,
+        "artifact_dir": "models",
     },
     "Random Forest": {
         "label": "Random Forest",
@@ -69,6 +73,7 @@ MODEL_OPTIONS = {
         "model_type": "rf",
         "validation_r2": 0.5917,
         "preferred": False,
+        "artifact_dir": "models",
     },
 }
 
@@ -90,37 +95,43 @@ PROD = {
 
 
 def _ensure_model_options() -> None:
-    required = []
-    for key, cfg in MODEL_OPTIONS.items():
-        if cfg["model_file"].startswith("RAW__"):
-            required.append(MODEL_DIR / cfg["model_file"])
-            required.append(MODEL_DIR / cfg["scaler_file"])
+    alternative_models = [
+        cfg["model_file"]
+        for key, cfg in MODEL_OPTIONS.items()
+        if key != "BiGRU"
+    ]
+    missing_models = [
+        MODEL_DIR / name
+        for name in alternative_models
+        if not (MODEL_DIR / name).exists()
+    ]
+    missing_scaler = not (PROCESSED_DIR / "RAW__TargetScaler__SPEI12.joblib").exists()
 
-    missing = [p for p in required if not p.exists()]
-    if not missing:
+    if not missing_models and not missing_scaler:
         return
 
     if not MODEL_BUNDLE.exists():
-        missing_names = ", ".join(p.name for p in missing)
+        missing_names = [p.name for p in missing_models]
+        if missing_scaler:
+            missing_names.append("RAW__TargetScaler__SPEI12.joblib")
         raise FileNotFoundError(
             "Alternative model artifacts are missing: "
-            f"{missing_names}. Upload model_options_bundle.zip to the "
-            "GitHub repository root and restart the Streamlit app."
+            + ", ".join(missing_names)
+            + ". Upload model_options_bundle.zip to the GitHub repository root."
         )
 
-    BASE_DIR.joinpath("models").mkdir(exist_ok=True)
-    BASE_DIR.joinpath("processed").mkdir(exist_ok=True)
+    MODEL_DIR.mkdir(exist_ok=True)
+    PROCESSED_DIR.mkdir(exist_ok=True)
+
+    allowed = {
+        "models/RAW__BiLSTM__SPEI12.keras",
+        "models/RAW__LSTM__SPEI12.keras",
+        "models/RAW__RF__SPEI12.joblib",
+        "models/RAW__XGBoost__SPEI12.joblib",
+        "processed/RAW__TargetScaler__SPEI12.joblib",
+    }
 
     with zipfile.ZipFile(MODEL_BUNDLE, "r") as archive:
-        allowed = {
-            "models/RAW__BiGRU__SPEI12.keras",
-            "models/RAW__BiLSTM__SPEI12.keras",
-            "models/RAW__LSTM__SPEI12.keras",
-            "models/RAW__RF__SPEI12.joblib",
-            "models/RAW__XGBoost__SPEI12.joblib",
-            "processed/RAW__TargetScaler__SPEI12.joblib",
-        }
-
         for member in archive.namelist():
             if member not in allowed:
                 continue
@@ -147,19 +158,26 @@ def load_artifacts(model_key: str):
         raise ValueError(f"Unsupported model: {model_key}")
 
     _ensure_model_options()
-
     cfg = MODEL_OPTIONS[model_key]
+
+    model_path = MODEL_DIR / cfg["model_file"]
+    if cfg["artifact_dir"] == "processed":
+        scaler_path = PROCESSED_DIR / cfg["scaler_file"]
+    elif model_key == "BiGRU":
+        scaler_path = MODEL_DIR / cfg["scaler_file"]
+    else:
+        scaler_path = PROCESSED_DIR / cfg["scaler_file"]
+
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r".*Device is changed from GPU to CPU.*")
         warnings.filterwarnings("ignore", message=r".*Changing updater from.*")
-
         if cfg["model_type"] in {"rf", "xgb"}:
-            model = joblib.load(MODEL_DIR / cfg["model_file"])
+            model = joblib.load(model_path)
         else:
             import tensorflow as tf
-            model = tf.keras.models.load_model(MODEL_DIR / cfg["model_file"])
+            model = tf.keras.models.load_model(model_path)
 
-    target_scaler = joblib.load(MODEL_DIR / cfg["scaler_file"])
+    target_scaler = joblib.load(scaler_path)
     numeric_scaler = joblib.load(PROCESSED_DIR / "numeric_feature_scaler.joblib")
 
     features_path = PROCESSED_DIR / "FINAL__SPEI12__RAW__BiGRU__features.txt"
@@ -202,32 +220,7 @@ def _standardize_uploaded_columns(df: pd.DataFrame) -> pd.DataFrame:
     if "date" not in out.columns:
         raise ValueError("Your file needs a 'date' column.")
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
-    out = out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
-    return out
-
-
-def engineer_monthly_from_daily(df: pd.DataFrame) -> pd.DataFrame:
-    df = _standardize_uploaded_columns(df)
-    needed = ["rainfall", "pet", "rh", "solar", "wind", "soil_moisture"]
-    missing = [c for c in needed if c not in df.columns]
-    if missing:
-        raise ValueError(f"Missing daily climate columns: {missing}")
-
-    df["month"] = df["date"].dt.to_period("M").dt.to_timestamp()
-    monthly = (
-        df.groupby("month")
-        .agg({
-            "rainfall": "sum",
-            "pet": "sum",
-            "rh": "mean",
-            "solar": "mean",
-            "wind": "mean",
-            "soil_moisture": "mean",
-        })
-        .reset_index()
-        .rename(columns={"month": "date"})
-    )
-    return add_engineered_features(monthly)
+    return out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
 
 
 def add_engineered_features(monthly: pd.DataFrame) -> pd.DataFrame:
@@ -236,7 +229,6 @@ def add_engineered_features(monthly: pd.DataFrame) -> pd.DataFrame:
     month_num = out["date"].dt.month
     out["month_sin"] = np.sin(2 * np.pi * month_num / 12)
     out["month_cos"] = np.cos(2 * np.pi * month_num / 12)
-
     out["rainfall_3m_sum"] = out["rainfall"].rolling(3).sum()
     out["pet_3m_sum"] = out["pet"].rolling(3).sum()
     out["wb_3m_sum"] = out["water_balance"].rolling(3).sum()
@@ -253,6 +245,29 @@ def add_engineered_features(monthly: pd.DataFrame) -> pd.DataFrame:
     out["soil_12m_mean"] = out["soil_moisture"].rolling(12).mean()
     out["rh_12m_mean"] = out["rh"].rolling(12).mean()
     return out
+
+
+def engineer_monthly_from_daily(df: pd.DataFrame) -> pd.DataFrame:
+    df = _standardize_uploaded_columns(df)
+    needed = ["rainfall", "pet", "rh", "solar", "wind", "soil_moisture"]
+    missing = [c for c in needed if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing daily climate columns: {missing}")
+    df["month"] = df["date"].dt.to_period("M").dt.to_timestamp()
+    monthly = (
+        df.groupby("month")
+        .agg({
+            "rainfall": "sum",
+            "pet": "sum",
+            "rh": "mean",
+            "solar": "mean",
+            "wind": "mean",
+            "soil_moisture": "mean",
+        })
+        .reset_index()
+        .rename(columns={"month": "date"})
+    )
+    return add_engineered_features(monthly)
 
 
 def load_demo_monthly(district: str) -> pd.DataFrame:
@@ -309,17 +324,13 @@ def prepare_input(monthly_df: pd.DataFrame, district: str, model_key: str):
     scaled_all = numeric_scaler.transform(
         window_df[RAW_NUMERIC_FEATURES].to_numpy(dtype=float)
     )
-
     scaled_all_df = pd.DataFrame(
-        scaled_all,
-        columns=RAW_NUMERIC_FEATURES,
-        index=window_df.index,
+        scaled_all, columns=RAW_NUMERIC_FEATURES, index=window_df.index
     )
     selected_numeric = scaled_all_df[numeric_features].to_numpy(dtype=np.float32)
 
     district_matrix = np.zeros((LOOKBACK, len(DISTRICTS)), dtype=np.float32)
     district_matrix[:, DISTRICTS.index(district)] = 1.0
-
     model_matrix = np.concatenate([selected_numeric, district_matrix], axis=1).astype(np.float32)
     return window_df, model_matrix
 
@@ -327,7 +338,6 @@ def prepare_input(monthly_df: pd.DataFrame, district: str, model_key: str):
 def predict_from_monthly(monthly_df: pd.DataFrame, district: str, model_key: str):
     window_df, model_matrix = prepare_input(monthly_df, district, model_key)
     cfg = MODEL_OPTIONS[model_key]
-
     model, target_scaler, _, _, _ = load_artifacts(model_key)
 
     if cfg["model_type"] == "neural":
