@@ -4,6 +4,7 @@ from pathlib import Path
 from functools import lru_cache
 import re
 import warnings
+import zipfile
 
 import joblib
 import numpy as np
@@ -12,10 +13,10 @@ import pandas as pd
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_DIR = BASE_DIR / "models"
 PROCESSED_DIR = BASE_DIR / "processed"
+MODEL_BUNDLE = BASE_DIR / "model_options_bundle.zip"
 
 DISTRICTS = ["Balangir", "Bargarh", "Nuapada", "Kalahandi", "Sundargarh"]
 LOOKBACK = 12
-TARGET = "SPEI12"
 
 RAW_NUMERIC_FEATURES = [
     "rainfall", "pet", "rh", "solar", "wind", "soil_moisture",
@@ -27,8 +28,6 @@ RAW_NUMERIC_FEATURES = [
     "soil_12m_mean", "rh_12m_mean",
 ]
 
-# Model comparison is based on the RAW SPEI12 validation run.
-# BiGRU is marked Preferred because it achieved the highest validation R².
 MODEL_OPTIONS = {
     "BiGRU": {
         "label": "⭐ BiGRU — Preferred",
@@ -73,7 +72,6 @@ MODEL_OPTIONS = {
     },
 }
 
-# Retained for compatibility with the previously deployed code.
 PROD = {
     "SPEI12": {
         "model_file": "FINAL__SPEI12__RAW__BiGRU.keras",
@@ -89,6 +87,47 @@ PROD = {
         "f1_macro": 0.3141,
     }
 }
+
+
+def _ensure_model_options() -> None:
+    required = []
+    for key, cfg in MODEL_OPTIONS.items():
+        if cfg["model_file"].startswith("RAW__"):
+            required.append(MODEL_DIR / cfg["model_file"])
+            required.append(MODEL_DIR / cfg["scaler_file"])
+
+    missing = [p for p in required if not p.exists()]
+    if not missing:
+        return
+
+    if not MODEL_BUNDLE.exists():
+        missing_names = ", ".join(p.name for p in missing)
+        raise FileNotFoundError(
+            "Alternative model artifacts are missing: "
+            f"{missing_names}. Upload model_options_bundle.zip to the "
+            "GitHub repository root and restart the Streamlit app."
+        )
+
+    BASE_DIR.joinpath("models").mkdir(exist_ok=True)
+    BASE_DIR.joinpath("processed").mkdir(exist_ok=True)
+
+    with zipfile.ZipFile(MODEL_BUNDLE, "r") as archive:
+        allowed = {
+            "models/RAW__BiGRU__SPEI12.keras",
+            "models/RAW__BiLSTM__SPEI12.keras",
+            "models/RAW__LSTM__SPEI12.keras",
+            "models/RAW__RF__SPEI12.joblib",
+            "models/RAW__XGBoost__SPEI12.joblib",
+            "processed/RAW__TargetScaler__SPEI12.joblib",
+        }
+
+        for member in archive.namelist():
+            if member not in allowed:
+                continue
+            destination = BASE_DIR / member
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(member) as src, destination.open("wb") as dst:
+                dst.write(src.read())
 
 
 def _load_feature_spec(path: Path) -> tuple[list[str], list[str]]:
@@ -107,6 +146,8 @@ def load_artifacts(model_key: str):
     if model_key not in MODEL_OPTIONS:
         raise ValueError(f"Unsupported model: {model_key}")
 
+    _ensure_model_options()
+
     cfg = MODEL_OPTIONS[model_key]
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r".*Device is changed from GPU to CPU.*")
@@ -122,9 +163,6 @@ def load_artifacts(model_key: str):
     numeric_scaler = joblib.load(PROCESSED_DIR / "numeric_feature_scaler.joblib")
 
     features_path = PROCESSED_DIR / "FINAL__SPEI12__RAW__BiGRU__features.txt"
-    if not features_path.exists():
-        features_path = PROCESSED_DIR / "FINAL__SPEI12__RAW__BiGRU__features.txt"
-
     numeric_features, district_features = _load_feature_spec(features_path)
     return model, target_scaler, numeric_scaler, numeric_features, district_features
 
@@ -161,10 +199,8 @@ def _standardize_uploaded_columns(df: pd.DataFrame) -> pd.DataFrame:
         elif "soil" in c and "moist" in c:
             rename[c] = "soil_moisture"
     out = out.rename(columns=rename)
-
     if "date" not in out.columns:
         raise ValueError("Your file needs a 'date' column.")
-
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out = out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
     return out
@@ -197,7 +233,6 @@ def engineer_monthly_from_daily(df: pd.DataFrame) -> pd.DataFrame:
 def add_engineered_features(monthly: pd.DataFrame) -> pd.DataFrame:
     out = monthly.copy().sort_values("date").reset_index(drop=True)
     out["water_balance"] = out["rainfall"] - out["pet"]
-
     month_num = out["date"].dt.month
     out["month_sin"] = np.sin(2 * np.pi * month_num / 12)
     out["month_cos"] = np.cos(2 * np.pi * month_num / 12)
@@ -205,22 +240,18 @@ def add_engineered_features(monthly: pd.DataFrame) -> pd.DataFrame:
     out["rainfall_3m_sum"] = out["rainfall"].rolling(3).sum()
     out["pet_3m_sum"] = out["pet"].rolling(3).sum()
     out["wb_3m_sum"] = out["water_balance"].rolling(3).sum()
-
     out["rainfall_6m_sum"] = out["rainfall"].rolling(6).sum()
     out["pet_6m_sum"] = out["pet"].rolling(6).sum()
     out["wb_6m_sum"] = out["water_balance"].rolling(6).sum()
-
     out["rainfall_12m_sum"] = out["rainfall"].rolling(12).sum()
     out["pet_12m_sum"] = out["pet"].rolling(12).sum()
     out["wb_12m_sum"] = out["water_balance"].rolling(12).sum()
-
     out["soil_3m_mean"] = out["soil_moisture"].rolling(3).mean()
     out["rh_3m_mean"] = out["rh"].rolling(3).mean()
     out["soil_6m_mean"] = out["soil_moisture"].rolling(6).mean()
     out["rh_6m_mean"] = out["rh"].rolling(6).mean()
     out["soil_12m_mean"] = out["soil_moisture"].rolling(12).mean()
     out["rh_12m_mean"] = out["rh"].rolling(12).mean()
-
     return out
 
 
@@ -243,7 +274,6 @@ def prepare_input(monthly_df: pd.DataFrame, district: str, model_key: str):
     df = monthly_df.copy()
     if "date" not in df.columns:
         raise ValueError("Input data must contain a 'date' column.")
-
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df = df.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
 
@@ -269,11 +299,10 @@ def prepare_input(monthly_df: pd.DataFrame, district: str, model_key: str):
         raise ValueError(f"Need at least {LOOKBACK} monthly rows; received {len(df)}.")
 
     window_df = df.tail(LOOKBACK).copy()
-
     if window_df[RAW_NUMERIC_FEATURES].isna().any().any():
         raise ValueError(
             "The latest 12 months contain missing engineered values. "
-            "Provide enough historical context to calculate the rolling features."
+            "Provide enough historical context to calculate rolling features."
         )
 
     numeric_scaler = joblib.load(PROCESSED_DIR / "numeric_feature_scaler.joblib")
@@ -288,17 +317,10 @@ def prepare_input(monthly_df: pd.DataFrame, district: str, model_key: str):
     )
     selected_numeric = scaled_all_df[numeric_features].to_numpy(dtype=np.float32)
 
-    district_matrix = np.zeros(
-        (LOOKBACK, len(DISTRICTS)),
-        dtype=np.float32,
-    )
+    district_matrix = np.zeros((LOOKBACK, len(DISTRICTS)), dtype=np.float32)
     district_matrix[:, DISTRICTS.index(district)] = 1.0
 
-    model_matrix = np.concatenate(
-        [selected_numeric, district_matrix],
-        axis=1,
-    ).astype(np.float32)
-
+    model_matrix = np.concatenate([selected_numeric, district_matrix], axis=1).astype(np.float32)
     return window_df, model_matrix
 
 
@@ -309,19 +331,11 @@ def predict_from_monthly(monthly_df: pd.DataFrame, district: str, model_key: str
     model, target_scaler, _, _, _ = load_artifacts(model_key)
 
     if cfg["model_type"] == "neural":
-        raw_pred = model.predict(
-            model_matrix[None, :, :],
-            verbose=0,
-        ).reshape(-1, 1)
+        raw_pred = model.predict(model_matrix[None, :, :], verbose=0).reshape(-1, 1)
     else:
-        raw_pred = model.predict(
-            model_matrix.reshape(1, -1)
-        ).reshape(-1, 1)
+        raw_pred = model.predict(model_matrix.reshape(1, -1)).reshape(-1, 1)
 
-    pred = float(
-        target_scaler.inverse_transform(raw_pred)[0, 0]
-    )
-
+    pred = float(target_scaler.inverse_transform(raw_pred)[0, 0])
     category, severity = classify_spei(pred)
 
     return {
