@@ -123,30 +123,74 @@ if run_prediction:
         selected_date = pd.Timestamp(observation_date)
         selected_month = selected_date.to_period("M").to_timestamp()
 
-        context_dates = pd.date_range(
-            end=selected_month - pd.offsets.MonthBegin(1),
-            periods=len(history),
-            freq="MS",
+        # For a historical month already present in the district dataset, use the
+        # actual preceding 22 months. Replace that month's six climate values with
+        # the user's entered values. This makes historical testing legitimate.
+        available_months = (
+            demo_df["date"].dt.to_period("M").sort_values().unique()
         )
-        historical_context = history.copy()
-        historical_context["date"] = context_dates
+        selected_period = selected_month.to_period("M")
 
-        current_row = pd.DataFrame(
-            [{
-                "date": selected_month,
-                "rainfall": rainfall,
-                "pet": pet,
-                "rh": rh,
-                "solar": solar,
-                "wind": wind,
-                "soil_moisture": soil_moisture,
-            }]
-        )
+        if selected_period in available_months:
+            prior = demo_df[
+                demo_df["date"].dt.to_period("M") < selected_period
+            ][["date"] + BASE_INPUTS].tail(22).copy()
 
-        model_history = pd.concat(
-            [historical_context, current_row],
-            ignore_index=True,
-        ).sort_values("date").reset_index(drop=True)
+            if len(prior) < 22:
+                raise ValueError(
+                    "Not enough historical context before the selected date. "
+                    "Choose a later date in the available dataset."
+                )
+
+            current_row = pd.DataFrame(
+                [{
+                    "date": selected_month,
+                    "rainfall": rainfall,
+                    "pet": pet,
+                    "rh": rh,
+                    "solar": solar,
+                    "wind": wind,
+                    "soil_moisture": soil_moisture,
+                }]
+            )
+            model_history = pd.concat(
+                [prior, current_row],
+                ignore_index=True,
+            ).sort_values("date").reset_index(drop=True)
+
+            context_note = (
+                "Historical test mode: using the actual 22 months immediately "
+                "preceding the selected date, with your entered values replacing "
+                "the selected month's climate observation."
+            )
+        else:
+            # For dates outside the stored dataset, use the latest available
+            # historical context without relabeling those historical timestamps.
+            # This is a scenario/nowcast mode, not a reconstruction of unseen history.
+            historical_context = demo_df[["date"] + BASE_INPUTS].tail(22).copy()
+
+            current_row = pd.DataFrame(
+                [{
+                    "date": selected_month,
+                    "rainfall": rainfall,
+                    "pet": pet,
+                    "rh": rh,
+                    "solar": solar,
+                    "wind": wind,
+                    "soil_moisture": soil_moisture,
+                }]
+            )
+
+            model_history = pd.concat(
+                [historical_context, current_row],
+                ignore_index=True,
+            ).sort_values("date").reset_index(drop=True)
+
+            context_note = (
+                "Scenario mode: the selected date is outside the stored dataset, "
+                "so the model uses the latest 22 available historical observations "
+                "as context and appends your entered observation."
+            )
 
         result = predict_from_monthly(model_history, district, selected_model)
 
