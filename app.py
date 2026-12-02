@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+import calendar
 from datetime import date
 
 import pandas as pd
@@ -52,7 +53,7 @@ with st.sidebar:
 
 st.subheader("Current Climate Observation")
 st.caption(
-    "Enter the observation date and the six current climate values. "
+    "Select the observation month and year and enter the six current climate values. "
     "The app combines them with historical district context to construct "
     "the 12-month temporal input required by the trained models."
 )
@@ -63,12 +64,15 @@ demo_df = load_demo_monthly(district).sort_values("date").copy()
 history = demo_df[["date"] + BASE_INPUTS].tail(22).copy()
 latest = history.tail(1).iloc[0]
 
-st.markdown("### Observation date")
-observation_date = st.date_input(
-    "Select day / month / year",
-    value=date.today(),
-    format="DD/MM/YYYY",
-)
+st.markdown("### Observation month and year")
+today = date.today()
+month_col, year_col = st.columns(2)
+with month_col:
+    month = st.selectbox("Month", list(range(1, 13)), index=today.month - 1,
+                         format_func=lambda m: calendar.month_name[m])
+with year_col:
+    year = st.selectbox("Year", list(range(2010, 2101)), index=today.year - 2010)
+observation_date = date(int(year), month, 1)
 
 left, right = st.columns(2)
 with left:
@@ -138,7 +142,7 @@ if run_prediction:
 
             if len(prior) < 22:
                 raise ValueError(
-                    "Not enough historical context before the selected date. "
+                    "Not enough historical context before the selected month. "
                     "Choose a later date in the available dataset."
                 )
 
@@ -160,7 +164,7 @@ if run_prediction:
 
             context_note = (
                 "Historical test mode: using the actual 22 months immediately "
-                "preceding the selected date, with your entered values replacing "
+                "preceding the selected month, with your entered values replacing "
                 "the selected month's climate observation."
             )
         else:
@@ -187,7 +191,7 @@ if run_prediction:
             ).sort_values("date").reset_index(drop=True)
 
             context_note = (
-                "Scenario mode: the selected date is outside the stored dataset, "
+                "Scenario mode: the selected month is outside the stored dataset, "
                 "so the model uses the latest 22 available historical observations "
                 "as context and appends your entered observation."
             )
@@ -195,7 +199,7 @@ if run_prediction:
         result = predict_from_monthly(model_history, district, selected_model)
 
         st.success(
-            f"Prediction generated for {selected_date.strftime('%d %B %Y')} using **{selected_model}**."
+            f"Prediction generated for {selected_date.strftime('%B %Y')} using **{selected_model}**."
         )
 
         r1, r2, r3 = st.columns(3)
@@ -257,7 +261,7 @@ else:
 
         1. Select the district.
         2. Select the model.
-        3. Select the observation day, month, and year.
+        3. Select the observation month and year.
         4. Enter rainfall, PET, relative humidity, solar radiation, wind speed, and soil moisture.
         5. Click **Predict**.
 
